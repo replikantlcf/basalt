@@ -1,0 +1,7 @@
+# ci.yml pins actionlint 1.7.12, whose runner-label database predates the ubuntu-26.04-arm labels.
+# Full_Build_aarch64-linux-gx10.yml builds on that label (the GX10 host is Ubuntu Server 26.04.1),
+# so its unknown-label diagnostic is ignored for that file alone.
+paths:
+  .github/workflows/Full_Build_aarch64-linux-gx10.yml:
+    ignore:
+      - 'label "ubuntu-26\.04-arm" is unknown'

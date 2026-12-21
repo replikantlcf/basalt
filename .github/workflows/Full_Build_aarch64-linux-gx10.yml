@@ -1,0 +1,177 @@
+name: Full Build for GX10 (GB10 sm_121) - Ubuntu 26.04 arm64, CUDA 13.5, target driver R620-open
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BUILD_DIR: build-gx10
+  CUDA_PKG: "13-5"                # cuda-nvcc-13-5 -> CUDA 13.5
+  CUDA_DIR: /usr/local/cuda-13.5  # toolkit dir uses a dot; apt package names use a dash
+  CCACHE_DIR: /home/runner/.cache/ccache-gx10
+  CCACHE_MAXSIZE: 3G
+
+jobs:
+  build:
+    # Ubuntu 26.04 / glibc 2.43 = exact ABI match for the GX10 host (Ubuntu Server 26.04.1 LTS).
+    # The Arm64 build is the GB10's: CUDA architecture 121 (the integrated Blackwell), NEON CPU
+    # kernels under portable -march=armv8.2-a+dotprod flags, every model registered, so the archive
+    # runs on the GX10's 128 GiB unified memory with the engine's integrated-GPU planning.
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Runner diagnostics (CPU part, flags, disk)
+        run: |
+          lscpu | grep -E 'Model name|^CPU\(s\)|Architecture' || true
+          grep -m1 '^CPU part' /proc/cpuinfo || true
+          # aarch64 cpuinfo uses 'Features', x86_64 uses 'Flags'
+          grep -m1 -iE '^(Flags|Features)' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(asimd|fp16|dotprod)$' | sort -u || true
+          df -h /
+
+      - name: Install build dependencies (apt)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config ccache python3
+
+      - name: Install CUDA toolkit 13.5 (nvcc + cudart + cuBLAS + NVTX headers, aarch64/sbsa)
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/sbsa/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          # cuda-nvcc pulls cuda-cudart-dev (with cccl, crt, the driver headers and culibos),
+          # libnvvm and libnvptxcompiler; libcublas-dev carries the cuBLAS/cuBLASLt headers the
+          # runtime-loaded cublas_library compiles against; cuda-nvtx carries nvtx3/nvToolsExt.h,
+          # which turns BASALT_NVTX on; cuobjdump and nvdisasm inspect the binary's device code.
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-${CUDA_PKG} cuda-cuobjdump-${CUDA_PKG} cuda-nvdisasm-${CUDA_PKG} \
+            libcublas-dev-${CUDA_PKG} cuda-nvtx-${CUDA_PKG}
+          "$CUDA_DIR/bin/nvcc" --version
+          df -h /
+
+      - name: Show toolchain versions
+        run: |
+          gcc --version | head -1
+          g++ --version | head -1
+          cmake --version | head -1
+          ninja --version
+          python3 --version
+
+      - name: Cache ccache
+        uses: actions/cache@v5
+        with:
+          path: /home/runner/.cache/ccache-gx10
+          key: ccache-gx10-${{ hashFiles('**/*.cu', '**/*.cuh', '**/*.c', '**/*.cpp', '**/*.h', '**/*.hpp', '**/CMakeLists.txt', 'cmake/*.cmake') }}
+          restore-keys: |
+            ccache-gx10-
+
+      - name: Configure CMake
+        run: |
+          cmake -S . -B "$BUILD_DIR" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_COMPILER="$CUDA_DIR/bin/nvcc" \
+            -DCUDAToolkit_ROOT="$CUDA_DIR" \
+            -DCMAKE_CUDA_ARCHITECTURES=121 \
+            -DBASALT_MODELS=all \
+            -DBUILD_TESTING=OFF \
+            -DBASALT_PYTHON_ENV=OFF \
+            -DBASALT_CUDA_RUNPATH=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+          # 121 is the GB10's compute capability and the Arm64 build's own default
+          # (cmake/target_arch.cmake); naming it only says it. The archive ships pyproject.toml
+          # and uv.lock, not an environment: the host's `uv sync` makes it. BASALT_CUDA_RUNPATH=OFF
+          # keeps the build machine's CUDA folder out of the binaries, as the release archives do;
+          # the host's loader finds cuBLAS 13 itself.
+
+      - name: Every model is in the build
+        run: |
+          want=$(sed -n 's/^set(BASALT_BUILTIN_MODELS \(.*\))$/\1/p' cmake/models.cmake | tr ' ' '\n' | sort)
+          have=$(tr -d '\r' < "$BUILD_DIR/generated/builtin_models.inc" | sed -n 's/^BASALT_BUILT_MODEL(\(.*\))$/\1/p' | sort)
+          if [ -z "$want" ] || [ "$want" != "$have" ]; then
+            echo "the build registers [${have//$'\n'/ }], not every model [${want//$'\n'/ }]" >&2
+            exit 1
+          fi
+
+      - name: Top up swap to 16 GB total (16 GB RAM runners)
+        run: |
+          # The final link phase is memory-heavy; hosted runners ship with only a few GiB of swap.
+          # NB: the runner image already has an ACTIVE /swapfile - ETXTBSY if we try to write to
+          # that path; use a separate file instead.
+          cur_mib=$(free -m | awk '/^Swap:/{print $2}')
+          echo "current swap: ${cur_mib:-0} MiB"
+          need_mib=$((16384 - ${cur_mib:-0}))
+          if [ "${need_mib:-0}" -gt 0 ]; then
+            sudo fallocate -l "${need_mib}M" /swapfile-extra || sudo dd if=/dev/zero of=/swapfile-extra bs=1M count="$need_mib"
+            sudo chmod 600 /swapfile-extra
+            sudo mkswap /swapfile-extra
+            sudo swapon /swapfile-extra
+          fi
+          swapon --show
+          free -h
+
+      - name: Start memory watchdog (logs every 20s during build)
+        run: |
+          nohup bash -c 'while true; do
+            echo "--- $(date -u +%H:%M:%S) ---";
+            free -m | head -3;
+            ps -eo pid,rss,comm --sort=-rss | head -6;
+            sleep 20;
+          done' > "$RUNNER_TEMP/memwatch.log" 2>&1 &
+          echo "watchdog started (pid $!)"
+
+      - name: Build (Release)
+        run: cmake --build "$BUILD_DIR" --parallel --target basalt basalt-bench basalt-device basalt-vision
+
+      - name: Show binary info, device code and dependencies (diagnostic)
+        if: always()
+        continue-on-error: true
+        run: |
+          file bin/basalt || true
+          ldd bin/basalt || true
+          readelf -d bin/basalt | grep NEEDED || true
+          # the fatbin must hold sm_121 device code, the GB10's compute capability
+          "$CUDA_DIR/bin/cuobjdump" --list-elf bin/basalt 2>/dev/null | sort -u | head -5 || true
+          ccache -s || true
+          echo "=== memory watchdog (last 60 lines) ==="
+          tail -n 60 "$RUNNER_TEMP/memwatch.log" 2>/dev/null || true
+
+      - name: Smoke test (basalt --version, --list-flags; no driver or GPU needed)
+        continue-on-error: true
+        run: |
+          # --version and --list-flags are CPU-only and run on the driverless CI runners too.
+          # `basalt doctor` names what the host still needs (driver, cuBLAS, the server's Python
+          # environment) when run on the GX10 itself; here it reports what a runner lacks.
+          bin/basalt --version
+          bin/basalt --list-flags | head -n 5 || true
+          bin/basalt doctor || true
+
+      - name: Package artifacts
+        run: |
+          # the project's own packer: the archive holds the four executables, the server and the
+          # Python files it imports, the expert profiles, draft vocabularies and bench fixtures,
+          # pyproject.toml and uv.lock (the host's `uv sync` makes the environment), the docs and
+          # the licences - the release archive's component list, for this platform.
+          ver=$(sed -n 's/^project(basalt VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          python3 tools/package_release.py --tag "v${ver}-gx10" --platform linux-arm64 --out .
+          sha256sum ./*.tar.gz > SHA256SUMS.txt
+          sha256sum ./*.tar.gz
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: basalt-gx10-ubuntu2604-cuda13.5-release
+          path: |
+            basalt-v*-gx10-linux-arm64.tar.gz
+            SHA256SUMS.txt
+          if-no-files-found: error
