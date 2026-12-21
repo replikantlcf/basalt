@@ -53,8 +53,8 @@ jobs:
           # runtime-loaded cublas_library compiles against; cuda-nvtx carries nvtx3/nvToolsExt.h,
           # which turns BASALT_NVTX on; cuobjdump and nvdisasm inspect the binary's device code.
           sudo apt-get install -y --no-install-recommends \
-            cuda-nvcc-${CUDA_PKG} cuda-cuobjdump-${CUDA_PKG} cuda-nvdisasm-${CUDA_PKG} \
-            libcublas-dev-${CUDA_PKG} cuda-nvtx-${CUDA_PKG}
+            "cuda-nvcc-${CUDA_PKG}" "cuda-cuobjdump-${CUDA_PKG}" "cuda-nvdisasm-${CUDA_PKG}" \
+            "libcublas-dev-${CUDA_PKG}" "cuda-nvtx-${CUDA_PKG}"
           "$CUDA_DIR/bin/nvcc" --version
           df -h /
 
@@ -122,12 +122,15 @@ jobs:
 
       - name: Start memory watchdog (logs every 20s during build)
         run: |
-          nohup bash -c 'while true; do
+          cat > "$RUNNER_TEMP/memwatch.sh" <<'WATCHDOG'
+          while true; do
             echo "--- $(date -u +%H:%M:%S) ---";
             free -m | head -3;
             ps -eo pid,rss,comm --sort=-rss | head -6;
             sleep 20;
-          done' > "$RUNNER_TEMP/memwatch.log" 2>&1 &
+          done
+          WATCHDOG
+          nohup bash "$RUNNER_TEMP/memwatch.sh" > "$RUNNER_TEMP/memwatch.log" 2>&1 &
           echo "watchdog started (pid $!)"
 
       - name: Build (Release)
