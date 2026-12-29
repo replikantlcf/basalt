@@ -16,6 +16,7 @@
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/head_draws.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include <exception>
@@ -80,11 +81,7 @@ bool Verifier::head_exact_again() const {
             basalt::kernels::i8p_head_slice(head_->i8p(), (int) g_->n_embd, (int) n_vocab_, tp_r0_, xq_, last_t_,
                                             head_logits_, (int) n_vocab_, cs_);
         }
-        basalt::kernels::tp_wait_logits(*tp_sync_, cs_);
-        if (tp_r1_rows_ != nullptr)
-            cudaMemcpy2DAsync(head_logits_ + tp_r0_, (size_t) n_vocab_ * sizeof(float), tp_r1_rows_,
-                              (size_t) tp_r1_ * sizeof(float), (size_t) tp_r1_ * sizeof(float), (size_t) last_t_,
-                              cudaMemcpyDefault, cs_);
+        basalt::kernels::tp_wait_logits(*tp_sync_, cs_, tp_r1_rows_, head_logits_, last_t_, tp_r0_, tp_r1_);
         head_screened_ = false;
         return cudaPeekAtLastError() == cudaSuccess;
     }
@@ -174,6 +171,7 @@ bool Verifier::resample_row(int t, int64_t pos0, const uint32_t* allow_mask, siz
         sp.counter = (uint64_t) pos0 + (uint64_t) t;
         if (hist_d_ != nullptr) { hist = hist_d_ + (size_t) t * (size_t) hist_len_; hist_n = (int) hist_len_; }
     }
+    sp.counter = core::redraw_counter(sp.counter, allow_mask != nullptr, bias != nullptr);
     sp.allow_mask = allow_mask != nullptr ? row_mask_device_ : nullptr;
     sp.n_drawn = 0;
     sp.drafts = nullptr;
