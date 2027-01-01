@@ -64,15 +64,17 @@ struct FakeSession final : basalt::model::ModelSession {
     int video_groups = 0;
 
     bool reads_video() const override { return true; }
-    basalt::model::Result encode_video(const std::string&, double, int,
-                                      const std::function<bool(const std::vector<float>&, int)>& put, int& groups,
+    basalt::model::Result encode_video(const std::string&, double, int, int,
+                                      const std::function<VideoNext(const std::vector<float>&, int)>& put, int& groups,
                                       basalt::model::ImageGrid& grid, std::vector<double>& times) override {
         grid = {1, 1};
         for (int i = 0; i < 3; ++i) {
             auto& p = basalt::core::progress();
             CHECK(p.busy.load());
             const auto before = p.beats.load();
-            CHECK(put({1.0f}, 1));
+            CHECK(put({}, 0) == VideoNext::Go);
+            CHECK(p.beats.load() == before);   // asking while the file is read is no progress
+            CHECK(put({1.0f}, 1) == VideoNext::Go);
             CHECK(p.beats.load() > before);
             times.push_back(i);
             ++video_groups;
@@ -483,7 +485,8 @@ RunOutcome run_restart_case(const std::string& dir, const EngineCfg& base,
     return r;
 }
 
-void test_idle_park(const std::string& dir, bool pool, bool integrated, ParkMode mode, int disk_mib, bool streamed) {
+void test_idle_park(const std::string& dir, bool pool, bool integrated, ParkMode mode, int disk_mib, bool streamed,
+                    size_t slots = 1) {
     remove_dir(dir);
     {
         EngineCfg cfg;
@@ -495,7 +498,7 @@ void test_idle_park(const std::string& dir, bool pool, bool integrated, ParkMode
         e.rt->conversations.emplace(16u << 20, 4);
         e.rt->conversations->set_spill(e.rt->disk.enabled());
         e.run_gen(32, make_tokens(1024, 11));
-        e.rt->bs.resize(1);
+        e.rt->bs.resize(slots);
         if (pool) CHECK(e.rt->pool_park(-1, false, nullptr));
         else (void) e.rt->park_idle_slot(-1);  // returns cells freed, zero for FakeSession
         CHECK(e.rt->live.empty());
@@ -759,6 +762,7 @@ int main() {
         test_idle_park(dir, pool, true, ParkMode::Image, 128, false);
         test_idle_park(dir, pool, true, ParkMode::Stream, 0, false);
         test_idle_park(dir, pool, true, ParkMode::Auto, 1, false);  // refused before writing
+        test_idle_park(dir, pool, false, ParkMode::Auto, 0, false, /*slots=*/0);  // an engine without batch slots
         test_idle_image_short_ram(dir, pool, 0);
     }
     test_idle_image_short_ram(base_dir + "-idle", true, 256);
